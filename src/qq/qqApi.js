@@ -1,4 +1,4 @@
-// QQ 官方機器人（QQ 開放平台 API v2）：單聊（C2C）收發。
+// QQ 官方機器人（QQ 開放平台 API v2）：單聊（C2C）與群聊（@機器人）收發。
 //
 // 文件：https://bot.q.qq.com/wiki/develop/api-v2/
 //   - access_token：POST https://api.bot.qq.com/app/getAppAccessToken { appId, clientSecret } → { access_token, expires_in }
@@ -6,9 +6,8 @@
 //   - 收訊息走 HTTP 回調（webhook）：簽名 Ed25519，種子 = Bot Secret 重複到 ≥32 字節再取前 32
 //       一般事件：簽 X-Signature-Timestamp + 原始 body，簽名 hex 放 X-Signature-Ed25519
 //       回調地址驗證（op 13）：簽 event_ts + plain_token，回 { plain_token, signature }
-//   - 單聊回覆：POST /v2/users/{openid}/messages；帶 msg_id = 被動回覆（每條用戶訊息有限次數 / 時效），
-//     不帶 = 主動消息（個人 Bot 每用戶每日上限 1000；用戶可在 QQ 裡關「允許主動發送」）
-//   - 富媒體：先 POST /v2/users/{openid}/files { file_type, url } 拿 file_info，再發 msg_type 7
+//   - 單聊回覆：POST /v2/users/{openid}/messages；群聊回覆：POST /v2/groups/{group_openid}/messages
+//   - 富媒體：先 POST /v2/users/{openid}/files 或 /v2/groups/{group_openid}/files 拿 file_info，再發 msg_type 7
 
 export const QQ_API = 'https://api.sgroup.qq.com';
 export const QQ_TOKEN_URL = 'https://api.bot.qq.com/app/getAppAccessToken';
@@ -119,8 +118,7 @@ export async function qqCall(token, method, path, body) {
 
 export const isPassiveExpired = (e) => PASSIVE_EXPIRED_CODES.has(Number(e?.code));
 
-/** C2C 事件 → { id, openid, text, voiceText, mediaUrls, ts } */
-export function parseC2c(d) {
+function parseAttachments(d) {
     const atts = Array.isArray(d?.attachments) ? d.attachments : [];
     const fix = (u) => (typeof u === 'string' && u.startsWith('//') ? `https:${u}` : u);
     let voiceText = '';
@@ -128,7 +126,6 @@ export function parseC2c(d) {
     for (const a of atts) {
         const ct = String(a?.content_type || '');
         if (ct === 'voice' || ct.startsWith('audio')) {
-            // 語音：有 ASR 文字就當語音訊息的內容；原檔是 SILK，抓 wav 版本存檔
             if (a.asr_refer_text) voiceText = String(a.asr_refer_text);
             if (a.voice_wav_url) mediaUrls.push(fix(a.voice_wav_url));
             else if (!a.asr_refer_text && a.url) mediaUrls.push(fix(a.url));
@@ -136,11 +133,32 @@ export function parseC2c(d) {
             mediaUrls.push(fix(a.url));
         }
     }
+    return { voiceText, mediaUrls };
+}
+
+/** C2C 事件 → { id, openid, text, voiceText, mediaUrls, ts } */
+export function parseC2c(d) {
+    const { voiceText, mediaUrls } = parseAttachments(d);
     const ts = Date.parse(d?.timestamp || '') || Date.now();
     return {
         id: String(d?.id || ''),
         openid: String(d?.author?.user_openid || d?.author?.id || ''),
         text: String(d?.content || '').trim(),
+        voiceText,
+        mediaUrls,
+        ts,
+    };
+}
+
+/** 群聊 @機器人事件 → { id, openid, groupOpenid, text, voiceText, mediaUrls, ts } */
+export function parseGroup(d) {
+    const { voiceText, mediaUrls } = parseAttachments(d);
+    const ts = Date.parse(d?.timestamp || '') || Date.now();
+    return {
+        id: String(d?.id || ''),
+        openid: String(d?.author?.member_openid || d?.author?.id || ''),
+        groupOpenid: String(d?.group_openid || ''),
+        text: String(d?.content || '').replace(/<@!\w+>/g, '').trim(),
         voiceText,
         mediaUrls,
         ts,
