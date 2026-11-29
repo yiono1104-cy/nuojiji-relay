@@ -1,19 +1,4 @@
 // QQ 橋接（QQ 開放平台官方機器人，單聊 + 群聊 @機器人，共享記憶並區分來源與成員）。
-// 流程和 iMessage 一樣是「平台把訊息推到中繼網址 → 攢一會兒 → 回覆」，所以沿用 ImessageBridgeCore 的
-// 排隊 / 連發合併 / 收媒體 / 公開檔案，只換掉 QQ 特有的：
-//   - 設定：AppID + AppSecret（中繼換 access_token 驗證），回調網址讓用戶貼到 QQ 開放平台
-//   - 收 webhook：Ed25519 驗簽 + 回調地址驗證（op 13）
-//   - 綁定：單聊認「發過綁定碼」的那個 QQ（openid）；群聊在單聊綁定後，於群內發「/绑定群」或綁定碼啟用
-//   - 區分來源與成員：私聊帶 [QQ私聊]，群聊帶 [QQ群聊·名字]（可用 /我是 名字 登記，未登記以成員後四碼識別）
-//   - 發送：有用戶剛發的 msg_id → 被動回覆（每條最多 4 次）；私聊用完改主動，群聊單輪上限 4 條
-//
-// QQ 特有 storage key：
-//   acc        { appId, appSecret, hookToken, publicBase, userOpenid, bindCode, createdAt, verifiedAt }
-//   qqToken    { token, expiresAt }
-//   qqReply    { msgId, eventId, at, used, groupOpenid }   最近一條用戶訊息（被動回覆與群聊路由用）
-//   qqGroups   { [groupOpenid]: true }                      已綁定啟用的白名單群聊
-//   qqNames    { [memberOpenid]: '名字' }                   群聊成員稱呼對照表
-
 import { ImessageBridgeCore } from '../imessage/imessageCore.js';
 import { now } from '../chatbridge/baseCore.js';
 import { bytesToB64 } from '../wechat/ilinkClient.js';
@@ -35,7 +20,6 @@ function memberLabel(openid, names) {
 function withSourceTag(m, tag) {
     const text = String(m.text || '').trim();
     const voiceText = String(m.voiceText || '').trim();
-    // 保留 /切换、/谁 等斜槓指令原樣，不加前綴
     if (text.startsWith('/') || text.startsWith('／')) return m;
     if (text) {
         return {
@@ -47,7 +31,6 @@ function withSourceTag(m, tag) {
     if (voiceText) {
         return { ...m, voiceText: `${tag} ${voiceText}` };
     }
-    // 純圖片 / 純檔案沒有正文時，補一截來源標記方便 App 與角色識別
     if (m.mediaUrls?.length) {
         return { ...m, text: tag };
     }
@@ -79,7 +62,6 @@ export class QqBridgeCore extends ImessageBridgeCore {
             bound: !!acc,
             appId: acc?.appId || '',
             linked: !!acc?.userOpenid,
-            // 還沒認到用戶本人 → 顯示綁定碼，讓用戶在 QQ 裡發給機器人
             bindCode: acc && !acc.userOpenid ? acc.bindCode : '',
             webhookUrl: acc && inboxId ? this._webhookUrl(acc, inboxId) : '',
             verifiedAt: acc?.verifiedAt || 0,
@@ -87,7 +69,6 @@ export class QqBridgeCore extends ImessageBridgeCore {
         };
     }
 
-    // 手機端填 AppID / AppSecret：先換一次 token 確認對，再存
     async setup(body) {
         const appId = String(body.appId || '').trim();
         const appSecret = String(body.appSecret || '').trim();
@@ -101,7 +82,6 @@ export class QqBridgeCore extends ImessageBridgeCore {
         const same = prev.appId === appId;
         const acc = {
             appId, appSecret,
-            // 換機器人 → 換新回調網址、重新綁定
             hookToken: same && prev.hookToken ? prev.hookToken : randomToken(),
             publicBase: String(body.publicBase).replace(/\/+$/, ''),
             userOpenid: same ? (prev.userOpenid || '') : '',
@@ -115,7 +95,6 @@ export class QqBridgeCore extends ImessageBridgeCore {
         return { json: { ok: true, webhookUrl: this._webhookUrl(acc, inboxId), bindCode: acc.userOpenid ? '' : acc.bindCode, linked: !!acc.userOpenid } };
     }
 
-    // 換一個 QQ 號聊：清掉已綁定的人與群，發新綁定碼
     async rebind() {
         const acc = await this.s.get('acc');
         if (!acc) return { status: 400, json: { error: 'not set up' } };
@@ -151,12 +130,6 @@ export class QqBridgeCore extends ImessageBridgeCore {
         return fresh.token;
     }
 
-    _recordSendError(isGroup, e) {
-        const msg = String(e?.message || e);
-        console.error(`[qq] ${isGroup ? 'group' : 'c2c'} send failed:`, msg);
-        this.lastWarn = { at: now(), text: `${isGroup ? 'QQ群聊' : 'QQ'}发送失败：${msg}` };
-    }
-
     // ---------- 發送通道 ----------
     _chanFor(acc, opts = {}) {
         const base = super._chanFor({ ...acc, provider: null });
@@ -176,22 +149,24 @@ export class QqBridgeCore extends ImessageBridgeCore {
 
         async function send(body) {
             const { ctx, isGroup, groupOpenid, path } = await resolveTarget();
+            console.log('[qq-send] target:', JSON.stringify({ isGroup, path, hasMsgId: !!ctx?.msgId, used: ctx?.used }));
             try {
                 const token = await self._token(acc);
                 const sameTarget = isGroup ? ctx?.groupOpenid === groupOpenid : !ctx?.groupOpenid;
                 if (sameTarget && ctx?.msgId && now() - ctx.at < PASSIVE_WINDOW_MS && (ctx.used || 0) < PASSIVE_MAX) {
                     const seq = (ctx.used || 0) + 1;
                     try {
-                        const r = await qqCall(token, 'POST', `${path}/messages`, {
+                        const payload = {
                             ...body,
                             msg_id: ctx.msgId,
                             msg_seq: seq,
-                            ...(ctx.eventId ? { event_id: ctx.eventId } : {}),
-                        });
+                        };
+                        const r = await qqCall(token, 'POST', `${path}/messages`, payload);
                         await self.s.put('qqReply', { ...ctx, used: seq });
-                        self.lastWarn = null;
+                        console.log('[qq-send] passive ok:', JSON.stringify(r));
                         return r;
                     } catch (e) {
+                        console.log('[qq-send] passive err:', e?.code, e?.status, e?.message);
                         if (!isPassiveExpired(e)) throw e;
                         await self.s.put('qqReply', { ...ctx, used: PASSIVE_MAX });
                     }
@@ -200,10 +175,10 @@ export class QqBridgeCore extends ImessageBridgeCore {
                     ...body,
                     msg_seq: Math.floor(Math.random() * 1e6) + 1,
                 });
-                self.lastWarn = null;
+                console.log('[qq-send] active ok:', JSON.stringify(r));
                 return r;
             } catch (e) {
-                self._recordSendError(isGroup, e);
+                console.log('[qq-send] FINAL ERROR:', e?.code, e?.status, e?.message);
                 throw e;
             }
         }
@@ -215,21 +190,16 @@ export class QqBridgeCore extends ImessageBridgeCore {
             return up.file_info;
         }
         async function sendMedia(fileType, url, bytes) {
-            const { isGroup, path } = await resolveTarget();
-            try {
-                let fileInfo = null;
-                let firstErr = null;
-                if (bytes?.length) {
-                    try { fileInfo = await upload(path, fileType, { file_data: bytesToB64(bytes) }); } catch (e) { firstErr = e; }
-                }
-                if (!fileInfo) {
-                    try { fileInfo = await upload(path, fileType, { url }); } catch (e) { throw firstErr || e; }
-                }
-                return await send({ msg_type: 7, media: { file_info: fileInfo } });
-            } catch (e) {
-                self._recordSendError(isGroup, e);
-                throw e;
+            const { path } = await resolveTarget();
+            let fileInfo = null;
+            let firstErr = null;
+            if (bytes?.length) {
+                try { fileInfo = await upload(path, fileType, { file_data: bytesToB64(bytes) }); } catch (e) { firstErr = e; }
             }
+            if (!fileInfo) {
+                try { fileInfo = await upload(path, fileType, { url }); } catch (e) { throw firstErr || e; }
+            }
+            return await send({ msg_type: 7, media: { file_info: fileInfo } });
         }
         async function bytesOf(ref) {
             const local = await self.loadSticker(ref);
@@ -255,7 +225,7 @@ export class QqBridgeCore extends ImessageBridgeCore {
                 try {
                     await sendMedia(FileType.VOICE, url, mp3);
                 } catch (e) {
-                    console.warn('[qq] voice as voice failed, send as file:', e?.message);
+                    console.log('[qq] voice as voice failed, send as file:', e?.message);
                     await sendMedia(FileType.FILE, `${url}?name=${encodeURIComponent(`${label || 'voice'}.mp3`)}`, mp3);
                 }
             },
@@ -280,18 +250,17 @@ export class QqBridgeCore extends ImessageBridgeCore {
         return { chan: this._chanFor(acc, { forceC2c }) };
     }
 
-    // ---------- 群聊綁定與認人指令：/绑定群、/我是 名字、/成员 ----------
+    // ---------- 群聊綁定與認人指令 ----------
     async _handleGroupCommand(acc, m, groups) {
         const raw = String(m.text || '').trim();
         const compact = raw.replace(/\s+/g, '');
         const chan = this._chanFor(acc, { groupOpenid: m.groupOpenid });
 
-        // 1. 綁定群聊：支持發「/绑定群」（可順帶寫名字如「/绑定群 小诺」），或尚未私聊綁定時發 6 位綁定碼
         const bindCmd = /^[\/／](?:绑定群|綁定群|绑定|綁定)(?:\s*(.*))?$/i.exec(raw);
         const isCodeMatch = !acc.userOpenid && acc.bindCode && compact === acc.bindCode;
         if (bindCmd || isCodeMatch) {
             if (!acc.userOpenid && !isCodeMatch) {
-                await chan.sendText(`还没完成私聊绑定呢，先发「${acc.bindCode}」把账号和本群一起绑定吧～`).catch(() => {});
+                await chan.sendText(`还没完成私聊绑定呢，先发「${acc.bindCode}」把账号和本群一起绑定吧～`);
                 return true;
             }
             let curAcc = acc;
@@ -307,42 +276,39 @@ export class QqBridgeCore extends ImessageBridgeCore {
                 const names = (await this.s.get('qqNames')) || {};
                 names[m.openid] = inlineName;
                 await this.s.put('qqNames', names);
-                await chan.sendText(`群聊绑定成功，顺便记住你是「${inlineName}」啦！现在可以直接 @我 聊天，其他人发「/我是 名字」就能认脸～`).catch(() => {});
+                await chan.sendText(`群聊绑定成功，顺便记住你是「${inlineName}」啦！现在可以直接 @我 聊天，其他人发「/我是 名字」就能认脸～`);
             } else {
-                await chan.sendText('群聊绑定成功！现在可以直接 @我 聊天啦～群里每个人发「/我是 你的名字」就能区分谁是谁。').catch(() => {});
+                await chan.sendText('群聊绑定成功！现在可以直接 @我 聊天啦～群里每个人发「/我是 你的名字」就能区分谁是谁。');
             }
             return true;
         }
 
-        // 還沒綁定這個群之前，不放行普通聊天（防止野群蹭額度）
         if (!groups?.[m.groupOpenid]) {
-            await chan.sendText('这个群还没绑定呢，在群里 @我 发送「/绑定群」就能激活聊天～').catch(() => {});
+            await chan.sendText('这个群还没绑定呢，在群里 @我 发送「/绑定群」就能激活聊天～');
             return true;
         }
 
-        // 2. 登記 / 修改成員名字
         const setMatch = /^[\/／](?:我是|改名|名字)(?:\s*(.*))?$/i.exec(raw);
         if (setMatch) {
             const name = String(setMatch[1] || '').trim().replace(/[\r\n\[\]]/g, '').slice(0, 20);
             if (!name) {
-                await chan.sendText('用法：@我 /我是 你的名字（例如：/我是 小诺）').catch(() => {});
+                await chan.sendText('用法：@我 /我是 你的名字（例如：/我是 小诺）');
                 return true;
             }
             const names = (await this.s.get('qqNames')) || {};
             names[m.openid] = name;
             await this.s.put('qqNames', names);
-            await chan.sendText(`记住啦，以后群里看到你就记成「${name}」～`).catch(() => {});
+            await chan.sendText(`记住啦，以后群里看到你就记成「${name}」～`);
             return true;
         }
 
-        // 3. 查看已登記成員
         if (/^[\/／](?:成员|成員|名单|名單)$/i.test(raw)) {
             const names = (await this.s.get('qqNames')) || {};
             const list = Object.entries(names).map(([id, n], i) => `${i + 1}. ${n}（${String(id).slice(-4).toUpperCase()}）`);
             const msg = list.length
                 ? `已登记的群成员：\n${list.join('\n')}\n\n发送「/我是 新名字」可以随时改名。`
                 : '还没有人登记名字呢，发「/我是 你的名字」就能认脸啦。';
-            await chan.sendText(msg).catch(() => {});
+            await chan.sendText(msg);
             return true;
         }
 
@@ -363,6 +329,7 @@ export class QqBridgeCore extends ImessageBridgeCore {
         const ack = { json: { op: 12 } };
         if (body?.op !== 0) return ack;
         const eventId = String(body?.id || '');
+        console.log('[qq-hook] event:', body?.t, 'id:', eventId);
 
         if (body?.t === 'C2C_MESSAGE_CREATE') {
             const m = parseC2c(body.d);
@@ -385,6 +352,7 @@ export class QqBridgeCore extends ImessageBridgeCore {
 
         if (body?.t === 'GROUP_AT_MESSAGE_CREATE') {
             const m = parseGroup(body.d);
+            console.log('[qq-hook] group parsed:', JSON.stringify({ openid: m.openid, groupOpenid: m.groupOpenid, text: m.text }));
             if (!m.groupOpenid) return ack;
 
             await this.s.put('lastUserAt', now());
