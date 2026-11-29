@@ -149,38 +149,28 @@ export class QqBridgeCore extends ImessageBridgeCore {
 
         async function send(body) {
             const { ctx, isGroup, groupOpenid, path } = await resolveTarget();
-            console.log('[qq-send] target:', JSON.stringify({ isGroup, path, hasMsgId: !!ctx?.msgId, used: ctx?.used }));
-            try {
-                const token = await self._token(acc);
-                const sameTarget = isGroup ? ctx?.groupOpenid === groupOpenid : !ctx?.groupOpenid;
-                if (sameTarget && ctx?.msgId && now() - ctx.at < PASSIVE_WINDOW_MS && (ctx.used || 0) < PASSIVE_MAX) {
-                    const seq = (ctx.used || 0) + 1;
-                    try {
-                        const payload = {
-                            ...body,
-                            msg_id: ctx.msgId,
-                            msg_seq: seq,
-                        };
-                        const r = await qqCall(token, 'POST', `${path}/messages`, payload);
-                        await self.s.put('qqReply', { ...ctx, used: seq });
-                        console.log('[qq-send] passive ok:', JSON.stringify(r));
-                        return r;
-                    } catch (e) {
-                        console.log('[qq-send] passive err:', e?.code, e?.status, e?.message);
-                        if (!isPassiveExpired(e)) throw e;
-                        await self.s.put('qqReply', { ...ctx, used: PASSIVE_MAX });
-                    }
+            const token = await self._token(acc);
+            const sameTarget = isGroup ? ctx?.groupOpenid === groupOpenid : !ctx?.groupOpenid;
+            if (sameTarget && ctx?.msgId && now() - ctx.at < PASSIVE_WINDOW_MS && (ctx.used || 0) < PASSIVE_MAX) {
+                const seq = (ctx.used || 0) + 1;
+                try {
+                    const r = await qqCall(token, 'POST', `${path}/messages`, {
+                        ...body,
+                        msg_id: ctx.msgId,
+                        msg_seq: seq,
+                    });
+                    await self.s.put('qqReply', { ...ctx, used: seq });
+                    return r;
+                } catch (e) {
+                    console.log('[qq-send] passive err:', e?.code, e?.status, e?.message);
+                    if (!isPassiveExpired(e)) throw e;
+                    await self.s.put('qqReply', { ...ctx, used: PASSIVE_MAX });
                 }
-                const r = await qqCall(token, 'POST', `${path}/messages`, {
-                    ...body,
-                    msg_seq: Math.floor(Math.random() * 1e6) + 1,
-                });
-                console.log('[qq-send] active ok:', JSON.stringify(r));
-                return r;
-            } catch (e) {
-                console.log('[qq-send] FINAL ERROR:', e?.code, e?.status, e?.message);
-                throw e;
             }
+            return await qqCall(token, 'POST', `${path}/messages`, {
+                ...body,
+                msg_seq: Math.floor(Math.random() * 1e6) + 1,
+            });
         }
 
         async function upload(path, fileType, extra) {
@@ -329,7 +319,6 @@ export class QqBridgeCore extends ImessageBridgeCore {
         const ack = { json: { op: 12 } };
         if (body?.op !== 0) return ack;
         const eventId = String(body?.id || '');
-        console.log('[qq-hook] event:', body?.t, 'id:', eventId);
 
         if (body?.t === 'C2C_MESSAGE_CREATE') {
             const m = parseC2c(body.d);
@@ -350,9 +339,8 @@ export class QqBridgeCore extends ImessageBridgeCore {
             return ack;
         }
 
-        if (body?.t === 'GROUP_AT_MESSAGE_CREATE') {
+        if (body?.t === 'GROUP_AT_MESSAGE_CREATE' || body?.t === 'GROUP_MESSAGE_CREATE') {
             const m = parseGroup(body.d);
-            console.log('[qq-hook] group parsed:', JSON.stringify({ openid: m.openid, groupOpenid: m.groupOpenid, text: m.text }));
             if (!m.groupOpenid) return ack;
 
             await this.s.put('lastUserAt', now());
