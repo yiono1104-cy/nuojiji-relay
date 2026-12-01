@@ -1,41 +1,26 @@
-// QQ 橋接（QQ 開放平台官方機器人，單聊 + 群聊 @機器人，共享記憶並區分來源與成員）。
+// QQ 橋接（QQ 開放平台官方機器人，單聊）。
+// 流程和 iMessage 一樣是「平台把訊息推到中繼網址 → 攢一會兒 → 回覆」，所以沿用 ImessageBridgeCore 的
+// 排隊 / 連發合併 / 收媒體 / 公開檔案，只換掉 QQ 特有的：
+//   - 設定：AppID + AppSecret（中繼換 access_token 驗證），回調網址讓用戶貼到 QQ 開放平台
+//   - 收 webhook：Ed25519 驗簽 + 回調地址驗證（op 13）
+//   - 綁定：任何人都能私聊機器人 → 只認「發過綁定碼」的那個 QQ（openid），別人發的不回、不花 AI 額度
+//   - 發送：有用戶剛發的 msg_id → 被動回覆（每條最多 4 次）；用完 / 過期 → 主動消息
+//
+// QQ 特有 storage key：
+//   acc       { appId, appSecret, hookToken, publicBase, userOpenid, bindCode, createdAt, verifiedAt }
+//   qqToken   { token, expiresAt }
+//   qqReply   { msgId, at, used }   最近一條用戶訊息（被動回覆用）
+
 import { ImessageBridgeCore } from '../imessage/imessageCore.js';
 import { now } from '../chatbridge/baseCore.js';
 import { bytesToB64 } from '../wechat/ilinkClient.js';
 import {
-    fetchAccessToken, qqCall, qqVerify, qqValidationReply, parseC2c, parseGroup, isPassiveExpired,
+    fetchAccessToken, qqCall, qqVerify, qqValidationReply, parseC2c, isPassiveExpired,
     FileType, PASSIVE_WINDOW_MS, PASSIVE_MAX,
 } from './qqApi.js';
 
 const randomToken = () => Array.from(crypto.getRandomValues(new Uint8Array(18)), (b) => b.toString(16).padStart(2, '0')).join('');
 const randomCode = () => String(100000 + (crypto.getRandomValues(new Uint32Array(1))[0] % 900000));
-
-function memberLabel(openid, names) {
-    const saved = names?.[openid];
-    if (saved) return saved;
-    const tail = String(openid || '').replace(/[^A-Za-z0-9]/g, '').slice(-4).toUpperCase();
-    return tail ? `成员${tail}` : '群成员';
-}
-
-function withSourceTag(m, tag) {
-    const text = String(m.text || '').trim();
-    const voiceText = String(m.voiceText || '').trim();
-    if (text.startsWith('/') || text.startsWith('／')) return m;
-    if (text) {
-        return {
-            ...m,
-            text: `${tag} ${text}`,
-            ...(voiceText ? { voiceText: `${tag} ${voiceText}` } : {}),
-        };
-    }
-    if (voiceText) {
-        return { ...m, voiceText: `${tag} ${voiceText}` };
-    }
-    if (m.mediaUrls?.length) {
-        return { ...m, text: tag };
-    }
-    return m;
-}
 
 export class QqBridgeCore extends ImessageBridgeCore {
     constructor(storage, env, hooks) {
@@ -62,6 +47,7 @@ export class QqBridgeCore extends ImessageBridgeCore {
             bound: !!acc,
             appId: acc?.appId || '',
             linked: !!acc?.userOpenid,
+            // 還沒認到用戶本人 → 顯示綁定碼，讓用戶在 QQ 裡發給機器人
             bindCode: acc && !acc.userOpenid ? acc.bindCode : '',
             webhookUrl: acc && inboxId ? this._webhookUrl(acc, inboxId) : '',
             verifiedAt: acc?.verifiedAt || 0,
@@ -69,6 +55,7 @@ export class QqBridgeCore extends ImessageBridgeCore {
         };
     }
 
+    // 手機端填 AppID / AppSecret：先換一次 token 確認對，再存
     async setup(body) {
         const appId = String(body.appId || '').trim();
         const appSecret = String(body.appSecret || '').trim();
@@ -82,6 +69,7 @@ export class QqBridgeCore extends ImessageBridgeCore {
         const same = prev.appId === appId;
         const acc = {
             appId, appSecret,
+            // 換機器人 → 換新回調網址、重新綁定
             hookToken: same && prev.hookToken ? prev.hookToken : randomToken(),
             publicBase: String(body.publicBase).replace(/\/+$/, ''),
             userOpenid: same ? (prev.userOpenid || '') : '',
@@ -95,24 +83,25 @@ export class QqBridgeCore extends ImessageBridgeCore {
         return { json: { ok: true, webhookUrl: this._webhookUrl(acc, inboxId), bindCode: acc.userOpenid ? '' : acc.bindCode, linked: !!acc.userOpenid } };
     }
 
+    // 換一個 QQ 號聊：清掉已綁定的人，發新綁定碼
     async rebind() {
         const acc = await this.s.get('acc');
         if (!acc) return { status: 400, json: { error: 'not set up' } };
         acc.userOpenid = '';
         acc.bindCode = randomCode();
         await this.s.put('acc', acc);
-        await Promise.all(['qqReply', 'qqGroups'].map((k) => this.s.delete(k)));
+        await this.s.delete('qqReply');
         return { json: { ok: true, bindCode: acc.bindCode } };
     }
 
     async unbind() {
-        await Promise.all(['acc', 'qqToken', 'qqReply', 'qqGroups', 'qqNames', 'pending', 'pendingSince', 'seen'].map((k) => this.s.delete(k)));
+        await Promise.all(['acc', 'qqToken', 'qqReply', 'pending', 'pendingSince', 'seen'].map((k) => this.s.delete(k)));
         await this.hooks.schedule(null);
         return { json: { ok: true } };
     }
 
     async sendTest() {
-        const opened = await this.openChannel({ forceC2c: true });
+        const opened = await this.openChannel();
         if (!opened?.chan) return { status: 400, json: { ok: false, error: opened?.reason || 'not set up' } };
         try {
             await opened.chan.sendText('糯叽机已连接 QQ。直接回这条消息就能和角色聊天，发「/切换」换角色。');
@@ -131,66 +120,49 @@ export class QqBridgeCore extends ImessageBridgeCore {
     }
 
     // ---------- 發送通道 ----------
-    _chanFor(acc, opts = {}) {
-        const base = super._chanFor({ ...acc, provider: null });
+    _chanFor(acc) {
+        const base = super._chanFor({ ...acc, provider: null }); // 拿 takeNew（排隊裡的新訊息）
         const self = this;
-        const explicitGroup = opts?.groupOpenid || '';
+        const path = `/v2/users/${encodeURIComponent(acc.userOpenid)}`;
 
-        async function resolveTarget() {
-            const ctx = await self.s.get('qqReply');
-            const g = opts?.forceC2c ? '' : (explicitGroup || ctx?.groupOpenid || '');
-            return {
-                ctx,
-                isGroup: !!g,
-                groupOpenid: g,
-                path: g ? `/v2/groups/${encodeURIComponent(g)}` : `/v2/users/${encodeURIComponent(acc.userOpenid)}`,
-            };
-        }
-
+        // 發一條：能被動回覆就帶 msg_id（每條用戶訊息最多 4 次、60 分鐘內），否則主動發
         async function send(body) {
-            const { ctx, isGroup, groupOpenid, path } = await resolveTarget();
             const token = await self._token(acc);
-            const sameTarget = isGroup ? ctx?.groupOpenid === groupOpenid : !ctx?.groupOpenid;
-            if (sameTarget && ctx?.msgId && now() - ctx.at < PASSIVE_WINDOW_MS && (ctx.used || 0) < PASSIVE_MAX) {
+            const ctx = await self.s.get('qqReply');
+            if (ctx?.msgId && now() - ctx.at < PASSIVE_WINDOW_MS && (ctx.used || 0) < PASSIVE_MAX) {
                 const seq = (ctx.used || 0) + 1;
                 try {
-                    const r = await qqCall(token, 'POST', `${path}/messages`, {
-                        ...body,
-                        msg_id: ctx.msgId,
-                        msg_seq: seq,
-                    });
+                    const r = await qqCall(token, 'POST', `${path}/messages`, { ...body, msg_id: ctx.msgId, msg_seq: seq });
                     await self.s.put('qqReply', { ...ctx, used: seq });
                     return r;
                 } catch (e) {
-                    console.log('[qq-send] passive err:', e?.code, e?.status, e?.message);
                     if (!isPassiveExpired(e)) throw e;
-                    await self.s.put('qqReply', { ...ctx, used: PASSIVE_MAX });
+                    await self.s.put('qqReply', { ...ctx, used: PASSIVE_MAX }); // 過期 / 次數用完 → 這條之後都主動發
                 }
             }
-            return await qqCall(token, 'POST', `${path}/messages`, {
-                ...body,
-                msg_seq: Math.floor(Math.random() * 1e6) + 1,
-            });
+            return qqCall(token, 'POST', `${path}/messages`, { ...body, msg_seq: Math.floor(Math.random() * 1e6) + 1 });
         }
 
-        async function upload(path, fileType, extra) {
+        // 富媒體：優先把位元組直接傳給 QQ（file_data）。QQ 伺服器在國內，讓它自己去抓中繼網址
+        // （*.workers.dev 被牆）會失敗 → 退成「[表情] 名稱」文字；直傳失敗才退回網址
+        async function upload(fileType, extra) {
             const token = await self._token(acc);
             const up = await qqCall(token, 'POST', `${path}/files`, { file_type: fileType, srv_send_msg: false, ...extra });
             if (!up?.file_info) throw new Error('QQ upload: no file_info');
             return up.file_info;
         }
         async function sendMedia(fileType, url, bytes) {
-            const { path } = await resolveTarget();
             let fileInfo = null;
             let firstErr = null;
             if (bytes?.length) {
-                try { fileInfo = await upload(path, fileType, { file_data: bytesToB64(bytes) }); } catch (e) { firstErr = e; }
+                try { fileInfo = await upload(fileType, { file_data: bytesToB64(bytes) }); } catch (e) { firstErr = e; }
             }
             if (!fileInfo) {
-                try { fileInfo = await upload(path, fileType, { url }); } catch (e) { throw firstErr || e; }
+                try { fileInfo = await upload(fileType, { url }); } catch (e) { throw firstErr || e; }
             }
-            return await send({ msg_type: 7, media: { file_info: fileInfo } });
+            return send({ msg_type: 7, media: { file_info: fileInfo } });
         }
+        // 中繼上的（stk: / om:）直接讀；外部網址由中繼先下載（Cloudflare 抓得到海外圖床）
         async function bytesOf(ref) {
             const local = await self.loadSticker(ref);
             if (local) return local.bytes;
@@ -204,105 +176,43 @@ export class QqBridgeCore extends ImessageBridgeCore {
         }
 
         return {
-            budget: PASSIVE_MAX,
+            budget: Infinity,
             takeNew: base.takeNew,
             sendText: (text) => send({ msg_type: 0, content: text }),
+            // 中繼存的圖（本機表情 / 手機補發的照片）→ 給 QQ 一個中繼上的公開網址去抓
             sendSticker: async (url) => sendMedia(FileType.IMAGE, await self._mediaUrl(acc, url), await bytesOf(url)),
+            // 角色拍的視頻（mp4）
             sendVideo: async (url) => sendMedia(FileType.VIDEO, await self._mediaUrl(acc, url), await bytesOf(url)),
+            // 合成語音（mp3）：先試語音條；QQ 只認 SILK 的話退成檔案發
             async sendVoice(mp3, label) {
                 const id = await self._putPublic(mp3, 'audio/mpeg', 'mp3');
                 const url = self._pubUrl(acc, await self.s.get('inbox'), id);
                 try {
                     await sendMedia(FileType.VOICE, url, mp3);
                 } catch (e) {
-                    console.log('[qq] voice as voice failed, send as file:', e?.message);
+                    console.warn('[qq] voice as voice failed, send as file:', e?.message);
                     await sendMedia(FileType.FILE, `${url}?name=${encodeURIComponent(`${label || 'voice'}.mp3`)}`, mp3);
                 }
             },
+            // 「對方正在輸入」：只在還能被動回覆時發（需要 msg_id）
             async typing(on) {
                 if (!on || this._typed) return;
                 this._typed = true;
                 try {
-                    const { ctx, isGroup } = await resolveTarget();
-                    if (!isGroup && ctx?.msgId && now() - ctx.at < PASSIVE_WINDOW_MS && (ctx.used || 0) < PASSIVE_MAX - 1) {
+                    const ctx = await self.s.get('qqReply');
+                    if (ctx?.msgId && now() - ctx.at < PASSIVE_WINDOW_MS && (ctx.used || 0) < PASSIVE_MAX - 1) {
                         await send({ msg_type: 6, input_notify: { input_type: 1, input_second: 60 } });
                     }
-                } catch { /* ignore */ }
+                } catch { /* 沒有輸入中提示照樣回 */ }
             },
         };
     }
 
-    async openChannel(opts = {}) {
+    async openChannel() {
         const acc = await this.s.get('acc');
         if (!acc) return { reason: 'not set up' };
         if (!acc.userOpenid) return { reason: 'not linked' };
-        const forceC2c = !!(opts?.proactive || opts?.forceC2c);
-        return { chan: this._chanFor(acc, { forceC2c }) };
-    }
-
-    // ---------- 群聊綁定與認人指令 ----------
-    async _handleGroupCommand(acc, m, groups) {
-        const raw = String(m.text || '').trim();
-        const compact = raw.replace(/\s+/g, '');
-        const chan = this._chanFor(acc, { groupOpenid: m.groupOpenid });
-
-        const bindCmd = /^[\/／](?:绑定群|綁定群|绑定|綁定)(?:\s*(.*))?$/i.exec(raw);
-        const isCodeMatch = !acc.userOpenid && acc.bindCode && compact === acc.bindCode;
-        if (bindCmd || isCodeMatch) {
-            if (!acc.userOpenid && !isCodeMatch) {
-                await chan.sendText(`还没完成私聊绑定呢，先发「${acc.bindCode}」把账号和本群一起绑定吧～`);
-                return true;
-            }
-            let curAcc = acc;
-            if (isCodeMatch) {
-                curAcc = { ...acc, userOpenid: m.openid, bindCode: '' };
-                await this.s.put('acc', curAcc);
-            }
-            const nextGroups = { ...(groups || {}), [m.groupOpenid]: true };
-            await this.s.put('qqGroups', nextGroups);
-
-            const inlineName = bindCmd ? String(bindCmd[1] || '').trim().replace(/[\r\n\[\]]/g, '').slice(0, 20) : '';
-            if (inlineName) {
-                const names = (await this.s.get('qqNames')) || {};
-                names[m.openid] = inlineName;
-                await this.s.put('qqNames', names);
-                await chan.sendText(`群聊绑定成功，顺便记住你是「${inlineName}」啦！现在可以直接 @我 聊天，其他人发「/我是 名字」就能认脸～`);
-            } else {
-                await chan.sendText('群聊绑定成功！现在可以直接 @我 聊天啦～群里每个人发「/我是 你的名字」就能区分谁是谁。');
-            }
-            return true;
-        }
-
-        if (!groups?.[m.groupOpenid]) {
-            await chan.sendText('这个群还没绑定呢，在群里 @我 发送「/绑定群」就能激活聊天～');
-            return true;
-        }
-
-        const setMatch = /^[\/／](?:我是|改名|名字)(?:\s*(.*))?$/i.exec(raw);
-        if (setMatch) {
-            const name = String(setMatch[1] || '').trim().replace(/[\r\n\[\]]/g, '').slice(0, 20);
-            if (!name) {
-                await chan.sendText('用法：@我 /我是 你的名字（例如：/我是 小诺）');
-                return true;
-            }
-            const names = (await this.s.get('qqNames')) || {};
-            names[m.openid] = name;
-            await this.s.put('qqNames', names);
-            await chan.sendText(`记住啦，以后群里看到你就记成「${name}」～`);
-            return true;
-        }
-
-        if (/^[\/／](?:成员|成員|名单|名單)$/i.test(raw)) {
-            const names = (await this.s.get('qqNames')) || {};
-            const list = Object.entries(names).map(([id, n], i) => `${i + 1}. ${n}（${String(id).slice(-4).toUpperCase()}）`);
-            const msg = list.length
-                ? `已登记的群成员：\n${list.join('\n')}\n\n发送「/我是 新名字」可以随时改名。`
-                : '还没有人登记名字呢，发「/我是 你的名字」就能认脸啦。';
-            await chan.sendText(msg);
-            return true;
-        }
-
-        return false;
+        return { chan: this._chanFor(acc) };
     }
 
     // ---------- webhook ----------
@@ -311,50 +221,31 @@ export class QqBridgeCore extends ImessageBridgeCore {
         if (!acc || token !== acc.hookToken) return { status: 404, json: { error: 'not found' } };
         let body;
         try { body = JSON.parse(raw); } catch { return { status: 400, json: { error: 'invalid json' } }; }
+        // 回調地址驗證：用 Bot Secret 簽 event_ts + plain_token
         if (body?.op === 13) {
             await this.s.put('acc', { ...acc, verifiedAt: now() });
             return { json: await qqValidationReply(acc.appSecret, body.d) };
         }
         if (!(await qqVerify(acc.appSecret, headers, raw))) return { status: 401, json: { error: 'bad signature' } };
         const ack = { json: { op: 12 } };
-        if (body?.op !== 0) return ack;
-        const eventId = String(body?.id || '');
+        if (body?.op !== 0 || body?.t !== 'C2C_MESSAGE_CREATE') return ack;
+        const m = parseC2c(body.d);
+        if (!m.openid) return ack;
 
-        if (body?.t === 'C2C_MESSAGE_CREATE') {
-            const m = parseC2c(body.d);
-            if (!m.openid) return ack;
-
-            if (!acc.userOpenid) {
-                if (m.text.replace(/\s+/g, '') !== acc.bindCode) return ack;
-                const next = { ...acc, userOpenid: m.openid, bindCode: '' };
-                await this.s.put('acc', next);
-                await this.s.put('qqReply', { msgId: m.id, eventId, at: now(), used: 0, groupOpenid: '' });
-                await this._chanFor(next, { forceC2c: true }).sendText('绑定成功。私聊可直接聊天；把机器人拉进群后在群里 @我 发「/绑定群」即可激活群聊。').catch(() => {});
-                return ack;
-            }
-            if (m.openid !== acc.userOpenid) return ack;
-
-            await this.s.put('qqReply', { msgId: m.id, eventId, at: now(), used: 0, groupOpenid: '' });
-            await this._enqueue([withSourceTag(m, '[QQ私聊]')]);
+        // 綁定：還沒認到人 → 只認發對綁定碼的那個 QQ
+        if (!acc.userOpenid) {
+            if (m.text.replace(/\s+/g, '') !== acc.bindCode) return ack;
+            const next = { ...acc, userOpenid: m.openid, bindCode: '' };
+            await this.s.put('acc', next);
+            await this.s.put('qqReply', { msgId: m.id, at: now(), used: 0 });
+            await this._chanFor(next).sendText('绑定成功。现在可以直接和角色聊天了，发「/切换」换角色。').catch((e) => { this.lastWarn = { at: now(), text: `QQ 发送失败：${e?.message || e}` }; });
             return ack;
         }
+        if (m.openid !== acc.userOpenid) return ack; // 別人發的：不回、不花 AI 額度
 
-        if (body?.t === 'GROUP_AT_MESSAGE_CREATE' || body?.t === 'GROUP_MESSAGE_CREATE') {
-            const m = parseGroup(body.d);
-            if (!m.groupOpenid) return ack;
-
-            await this.s.put('lastUserAt', now());
-            await this.s.put('qqReply', { msgId: m.id, eventId, at: now(), used: 0, groupOpenid: m.groupOpenid });
-
-            const groups = (await this.s.get('qqGroups')) || {};
-            if (await this._handleGroupCommand(acc, m, groups)) return ack;
-
-            const names = (await this.s.get('qqNames')) || {};
-            const who = memberLabel(m.openid, names);
-            await this._enqueue([withSourceTag(m, `[QQ群聊·${who}]`)]);
-            return ack;
-        }
-
+        // 最新一條的 msg_id 拿來被動回覆
+        await this.s.put('qqReply', { msgId: m.id, at: now(), used: 0 });
+        await this._enqueue([m]);
         return ack;
     }
 }
